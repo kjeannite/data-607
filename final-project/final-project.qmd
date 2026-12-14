@@ -1,0 +1,242 @@
+---
+title: "Final Project: Spotify Popularity and ListenBrainz Listeners"
+author: "Kenny Jeannite"
+date: "2026-12-13"
+format:
+  html:
+    toc: true
+    embed-resources: true
+    code-tools: true
+    fig-width: 8
+    fig-height: 4.4
+---
+
+```{r setup, include=FALSE}
+if (.Platform$OS.type == "windows" && !l10n_info()[["UTF-8"]]) {
+  invisible(Sys.setlocale("LC_CTYPE", ".UTF-8"))
+}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE)
+library(dplyr)
+library(tidyr)
+library(stringr)
+library(readr)
+library(ggplot2)
+library(knitr)
+source("R/analysis.R")
+theme_set(theme_minimal(base_size = 12) +
+            theme(panel.grid.minor = element_blank(),
+                  plot.title = element_text(face = "bold", size = 14)))
+pct <- function(x) scales::percent(x, accuracy = 0.1)
+```
+
+# Introduction
+
+I listen to music every day, and I wanted to know what I could actually tell about a song from its Spotify popularity score. For example, both "Casual" by Roxy Dekker and "Nude" by Radiohead had a score of 74 in my dataset. When I looked them up on ListenBrainz, one had 71 listeners and the other had 193,705. What could explain that much of a difference?
+
+I followed the **OSEMN workflow** in R. I obtained data from Spotify, MusicBrainz and ListenBrainz, cleaned and matched the recordings, and explored the data with tables and charts. I then used Spearman's correlation and a simple linear regression to study the relationship between popularity and listener counts. I interpreted the results with four questions in mind.
+
+1. Which songs was I able to match, and which songs did I lose?
+2. Do songs with higher Spotify scores have more listeners on ListenBrainz?
+3. Among songs with the same score, do older songs have more listeners?
+4. Does the relationship hold across genres?
+
+# Getting the Data
+
+I started with the [Top 10,000 Spotify Songs dataset](https://www.kaggle.com/datasets/serkantysz/annas-archive-top-10k-spotify-songs-metadata-2025). In `prepare.R`, I kept seven columns from `songs.csv` and left out the lyrics and audio features. The smaller file is included with the project.
+
+```{r spotify-sample}
+spotify <- read_spotify()
+tracks <- sample_tracks(spotify)  # 1,000 tracks without replacement, seed 607
+
+bind_rows(Catalog = spotify, Sample = tracks, .id = "Source") %>%
+  group_by(Source) %>%
+  summarise(Tracks = n(), IDs = n_distinct(track_id),
+            Min = min(popularity), Median = median(popularity),
+            Mean = mean(popularity), Max = max(popularity)) %>%
+  kable(digits = 2)
+```
+
+The sample and the full file have almost the same average score. What stands out to me is that the lowest score in the entire file is 70. Even the least popular song in this sample made the top 10,000. That limits what I can say about the rest of Spotify.
+
+## Getting the API data
+
+I started with the Spotify track ID, but I couldn't use it to look up listener counts directly. To get from Spotify to ListenBrainz, I needed two other IDs.
+
+- The **ISRC** is a code for a recording. I sent these codes to the [MusicBrainz recording search](https://musicbrainz.org/doc/MusicBrainz_API/Search) in groups of 15.
+- When MusicBrainz returned one recording for a code, I took its **MusicBrainz ID** and sent it to the [ListenBrainz popularity API](https://listenbrainz.readthedocs.io/en/latest/users/api/popularity.html) in groups of up to 50.
+
+ListenBrainz returns both the number of plays and the number of people who logged the recording. I used `total_user_count` because someone listening to a song 50 times should count as one listener for my question.
+
+Here is how the collector turns the list of recordings into a table and looks up the listener counts. I saved the results on December 13, 2026, so rendering this report uses the same data each time.
+
+```{r api-example, eval=FALSE}
+source("R/musicbrainz.R")
+
+# Example of one batch. collect.R repeats this for the full sample.
+recordings <- find_recordings(tracks$isrc[1:15])
+ids <- recordings %>% filter(status == "found") %>% pull(mbid)
+audience <- find_listeners(unique(ids))
+left_join(recordings, audience, by = "mbid")
+```
+
+One issue I ran into was getting an HTTP 503 error partway through the download. I saved each successful batch separately so I could pick up where I left off. For example, when batch 19 failed, I already had the first 270 tracks saved.
+
+# Cleaning and Joining the Data
+
+Some Spotify release dates have a full date, while others have just the year or year and month. For `r sum(nchar(tracks$release_date) < 10)` sampled tracks I didn't have a full date. In `read_spotify()`, I used the first four digits and calculated age as of 2025, the year of the Spotify file. A reissue can have a later release year than the original recording.
+
+```{r join}
+api <- read_csv("data/musicbrainz.csv", na = "",
+                col_types = cols(.default = "c", listeners = "d"))
+
+# I join on both the Spotify track ID and the recording code.
+stopifnot(nrow(api) == 1000, !anyDuplicated(api$track_id),
+          setequal(tracks$track_id, api$track_id),
+          !anyDuplicated(tracks$isrc))
+
+audit <- audit_matches(tracks, api) %>%
+  mutate(keep = match_type %in% c("Exact", "Close"),
+         band = cut(popularity, c(69, 74, 79, 100),
+                    labels = c("70-74", "75-79", "80-100")))
+
+audit %>% count(status, name = "Tracks") %>% kable()
+```
+
+Of the 1,000 ISRCs, 676 led to one recording. Another 127 led to more than one, and 197 didn't return anything. I left out the ambiguous ones because I couldn't tell which recording to use. Of the 676 unique matches, 11 had no listener count. A missing count doesn't tell me that nobody listened.
+
+## Checking the titles
+
+Even when two recordings shared an ISRC, their titles sometimes looked different. I ignored capitalization, punctuation and extra spaces. Then I used Levenshtein distance to check how many letters I would have to change, add or remove to make the titles match. A similarity of 1 means the cleaned titles are identical.
+
+```{r compare-titles}
+# similarity() uses stringdist with method = "lv", or adist in base R.
+audit %>%
+  filter(match_type %in% c("Close", "Review title")) %>%
+  arrange(desc(title_score)) %>%
+  select(track_name, mb_title, title_score) %>%
+  head(5) %>%
+  kable(digits = 3, col.names = c("Spotify", "MusicBrainz", "Similarity"))
+```
+
+I kept titles with at least 90% similarity. This let me keep "Luz De Dia" even though MusicBrainz spells it "Luz de día." One problem with that cutoff is that Spotify sometimes puts the featured artist in the title.
+
+For example, Spotify lists "Cold (feat. Future)" and MusicBrainz lists "Cold." I left cases like this out of the main comparison because I wanted to use the same rule for every song.
+
+# Question 1. Which Songs Did I Match?
+
+```{r coverage}
+matched <- audit %>% filter(keep)
+stopifnot(!anyDuplicated(matched$mbid), all(is.finite(matched$listeners)))
+
+audit %>% count(match_type, sort = TRUE) %>%
+  mutate(Share = pct(n / sum(n))) %>%
+  kable(col.names = c("Result", "Tracks", "Share"))
+
+coverage <- audit %>% group_by(band) %>%
+  summarise(sampled = n(), kept = sum(keep), rate = mean(keep))
+
+ggplot(coverage, aes(band, rate)) +
+  geom_col(width = .65, fill = "steelblue") +
+  geom_text(aes(label = paste0(pct(rate), " (", kept, "/", sampled, ")")),
+            vjust = -.6) +
+  scale_y_continuous(limits = c(0, 1), labels = scales::percent) +
+  labs(title = "Higher-scoring tracks made it through the checks more often",
+       x = "Spotify popularity", y = "Share of tracks retained")
+```
+
+I ended up with **`r nrow(matched)` tracks out of 1,000**. I kept `r pct(coverage$rate[1])` of the songs scoring 70 to 74 compared with `r pct(coverage$rate[3])` of the songs scoring 80 or higher. I started with a random sample, but the songs I could actually use lean toward higher scores. I can't tell how the missing songs would have changed the correlation.
+
+# Question 2. Do Higher Scores Mean More Listeners?
+
+I split the songs into three groups by Spotify score and compared the median listener count in each group.
+
+```{r listener-summary}
+matched %>%
+  group_by(band) %>%
+  summarise(Tracks = n(), Listeners = median(listeners)) %>%
+  kable(col.names = c("Spotify score", "Tracks", "Median listeners"),
+        format.args = list(big.mark = ","))
+```
+
+The median went from **1,297 listeners** for songs scoring 70 to 74 to **6,329** for songs scoring 80 or higher. I used the median because a few songs had huge audiences. For example, Nirvana's "Smells Like Teen Spirit" had 324,910 listeners.
+
+Each dot below represents one song. I used a log scale to make the smaller audiences easier to see. Each step up the vertical axis means ten times as many listeners.
+
+```{r score-plot}
+ggplot(matched, aes(popularity, listeners)) +
+  geom_point(position = position_jitter(width = .18, height = 0, seed = 607),
+             color = "steelblue4", alpha = .45) +
+  geom_smooth(method = "lm", formula = y ~ x, se = FALSE, color = "firebrick") +
+  scale_y_log10(labels = scales::comma) +
+  labs(title = "Audience size varies widely at the same Spotify score",
+       x = "Spotify popularity", y = "ListenBrainz listeners (log scale)")
+```
+
+The red line is a simple linear regression. It slopes up, but there's a wide range of listener counts at almost every score. I used Spearman's correlation to check how closely the two rankings lined up.
+
+```{r correlation}
+cor(matched$popularity, matched$listeners, method = "spearman")
+```
+
+The correlation was **0.355**. Songs with higher Spotify scores generally had more listeners on ListenBrainz, but knowing the score alone didn't tell me much about the audience for a particular song.
+
+# Question 3. What About Songs With the Same Score?
+
+I went back to the two songs from the introduction. "Casual" came out in 2025 and "Nude" came out in 2007. Since 74 was the median score in my sample, I had enough songs at that score to compare more than just those two.
+
+```{r same-score}
+same_score <- matched %>% filter(popularity == 74)
+
+same_score %>% group_by(age_group) %>%
+  summarise(Tracks = n(), Median = median(listeners)) %>%
+  kable(col.names = c("Age in 2025", "Tracks scoring 74", "Median listeners"))
+
+ggplot(same_score, aes(age_group, listeners)) +
+  geom_boxplot(outlier.shape = NA, fill = "aliceblue", width = .55) +
+  geom_point(position = position_jitter(width = .12, height = 0, seed = 607),
+             color = "steelblue4", alpha = .7) +
+  scale_y_log10(labels = scales::comma) +
+  labs(title = "All 66 songs scored 74 on Spotify",
+       subtitle = "Each dot is a song. The line inside each box marks the median.",
+       x = "Years since the listed release", y = "ListenBrainz listeners (log scale)")
+```
+
+All 66 songs scored 74, but the median went from about **398 listeners** for the newest group to **32,785** for the oldest. Older songs have had more time to reach listeners. Another possibility is that the older songs still popular enough to make the top 10,000 are unusual.
+
+# Question 4. Does the Relationship Vary by Genre?
+
+Spotify's genre column can hold several values in one row. I split those values into separate rows so a song labeled "Pop, Rock" could count in both groups. I only did this for the genre comparison. I counted each song only once in the overall comparison.
+
+```{r genres}
+genres <- matched %>%
+  separate_rows(main_genres, sep = ",\\s*") %>%
+  distinct(track_id, main_genres, .keep_all = TRUE) %>%
+  group_by(main_genres) %>%
+  summarise(Tracks = n(),
+            Correlation = cor(popularity, listeners, method = "spearman")) %>%
+  filter(Tracks >= 30) %>%
+  arrange(desc(Correlation))
+
+ggplot(genres, aes(Correlation, reorder(main_genres, Correlation))) +
+  geom_col(fill = "steelblue", width = .65) +
+  geom_text(aes(label = round(Correlation, 3)), hjust = -.15) +
+  scale_x_continuous(expand = expansion(mult = c(0, .18))) +
+  labs(title = "Spotify scores and listener counts by genre",
+       subtitle = "Genres with at least 30 matched songs",
+       x = "Spearman correlation", y = NULL)
+```
+
+Pop had the clearest relationship (0.442). For Traditional Music, the correlation was close to zero. I had 305 Pop songs and only 53 Traditional Music songs, so I would be careful about drawing conclusions from that difference.
+
+# Conclusion
+
+Songs with higher Spotify scores usually had more listeners on ListenBrainz. What stood out to me was how different the audiences could be for songs with the same score. Both "Casual" and "Nude" scored 74, but "Casual" had 71 listeners and "Nude" had 193,705.
+
+One limitation is timing. I compared Spotify scores from 2025 with listener totals collected in December 2026. If I did this again, I would track how many new listeners each song gained over the same month and compare that with its Spotify score for that month.
+
+# Sources
+
+- [Kaggle, Top 10,000 Spotify Songs](https://www.kaggle.com/datasets/serkantysz/annas-archive-top-10k-spotify-songs-metadata-2025). Source of the Spotify track metadata and popularity scores.
+- [MusicBrainz recording search](https://musicbrainz.org/doc/MusicBrainz_API/Search) for recording IDs and titles.
+- [ListenBrainz popularity API](https://listenbrainz.readthedocs.io/en/latest/users/api/popularity.html) for the count of distinct listeners per recording.
+- I used ChatGPT to help write the code to get data from the API calls and fixing the code.

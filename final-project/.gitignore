@@ -1,0 +1,5 @@
+.Renviron
+.env
+.Rproj.user/
+data/.progress/
+*_files/
